@@ -6,6 +6,40 @@ import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 chromium.use(StealthPlugin());
 
 // ============================================
+// RESILIENT NAVIGATION (added 2026-12-03)
+// ============================================
+// Chromium aborts in-flight requests with net::ERR_NETWORK_CHANGED when the container's
+// network interfaces/IPs change — on Apify this happens right after container start, so
+// the very first page.goto occasionally died ~60ms in and killed the whole run (a manual
+// re-trigger then worked fine). These errors are transient: retry them with backoff.
+// Timeouts are deliberately NOT retried (each one already costs 30-90s).
+const TRANSIENT_NET_ERRORS = [
+    'ERR_NETWORK_CHANGED',
+    'ERR_INTERNET_DISCONNECTED',
+    'ERR_NAME_NOT_RESOLVED',
+    'ERR_ADDRESS_UNREACHABLE',
+    'ERR_CONNECTION_RESET',
+    'ERR_CONNECTION_CLOSED',
+    'ERR_CONNECTION_REFUSED',
+    'ERR_NETWORK_IO_SUSPENDED',
+];
+
+async function gotoWithRetry(page, url, options = {}, { attempts = 4, label = url } = {}) {
+    const backoffs = [2000, 5000, 10000];
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return await page.goto(url, options);
+        } catch (err) {
+            const code = TRANSIENT_NET_ERRORS.find(c => err.message?.includes(c));
+            if (!code || attempt === attempts) throw err;
+            const wait = backoffs[Math.min(attempt - 1, backoffs.length - 1)];
+            console.log(`  ⚠️ ${code} while loading ${label} (attempt ${attempt}/${attempts}) — transient network blip, retrying in ${wait / 1000}s...`);
+            await new Promise(r => setTimeout(r, wait));
+        }
+    }
+}
+
+// ============================================
 // HUMAN-LIKE BEHAVIOR HELPERS
 // ============================================
 
@@ -389,10 +423,10 @@ await Actor.main(async () => {
         console.log('\n🌐 STEP 1: Verifying Manheim session...');
         console.log('  → Navigating to: https://www.manheim.com/');
 
-        await page.goto('https://www.manheim.com/', {
+        await gotoWithRetry(page, 'https://www.manheim.com/', {
             waitUntil: 'domcontentloaded',
             timeout: 90000
-        });
+        }, { label: 'Manheim home' });
         console.log('  ✅ Page loaded (domcontentloaded)');
 
         console.log('  → Waiting 3-5 seconds...');
@@ -433,10 +467,10 @@ await Actor.main(async () => {
         // is kept below (disabled) for reference only.
         console.log('  → Opening MMR tool via DIRECT navigation (popup OAuth flow no longer authenticates)...');
         mmrPage = await context.newPage();
-        await mmrPage.goto('https://mmr.manheim.com/ui-mmr/?country=US&popup=true&source=man', {
+        await gotoWithRetry(mmrPage, 'https://mmr.manheim.com/ui-mmr/?country=US&popup=true&source=man', {
             waitUntil: 'domcontentloaded',
             timeout: 60000
-        });
+        }, { label: 'MMR tool' });
         console.log('  ✅ MMR tool opened via direct navigation');
 
         /* ---- DISABLED: legacy header-button + popup OAuth flow (broke 2026-07-10) ----
@@ -1020,10 +1054,10 @@ await Actor.main(async () => {
                 // CRITICAL: Refresh the page to recover from error state
                 console.log('  🔄 Refreshing MMR tool to recover from error...');
                 try {
-                    await mmrPage.goto('https://mmr.manheim.com/ui-mmr/?country=US&popup=true&source=man', {
+                    await gotoWithRetry(mmrPage, 'https://mmr.manheim.com/ui-mmr/?country=US&popup=true&source=man', {
                         waitUntil: 'domcontentloaded',
                         timeout: 30000
-                    });
+                    }, { label: 'MMR tool (recovery)' });
                     await humanDelay(3000, 4000);
                     console.log('  ✅ MMR tool refreshed and ready');
                 } catch (refreshError) {
